@@ -17,3 +17,6 @@ Students often waste time visiting faculty rooms only to find them unavailable �
 🔐 Role-based Access — Separate dashboards for Students, Faculty, and Admins
 🏛️ Department Filtering — Filter faculty by department, designation, or subject
 📱 Responsive Design — Works across desktop and mobile browsers
+
+
+Live Link: https://faculty-availability-tracker-for-st.vercel.app/
