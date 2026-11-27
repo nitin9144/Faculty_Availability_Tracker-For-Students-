@@ -1,6 +1,9 @@
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 
 const BASE = `https://${projectId}.supabase.co/functions/v1/make-server-8e27595f`;
+const CHAT_API_BASE = (
+  import.meta.env.VITE_CHAT_API_URL || 'https://faculty-availability-tracker-api-1.onrender.com'
+).replace(/\/$/, '');
 
 async function request<T = unknown>(
   method: string,
@@ -25,6 +28,34 @@ export interface StudentUser {
   name: string;
   email: string;
   role: 'student';
+}
+
+export interface ChatRequestMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+async function sendChatMessage(messages: ChatRequestMessage[]): Promise<{ reply: string }> {
+  const response = await fetch(`${CHAT_API_BASE}/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages }),
+  });
+  const data: unknown = await response.json();
+
+  if (!response.ok) {
+    const detail =
+      typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string'
+        ? data.detail
+        : `Chat request failed with status ${response.status}`;
+    throw new Error(detail);
+  }
+
+  if (typeof data !== 'object' || data === null || !('reply' in data) || typeof data.reply !== 'string') {
+    throw new Error('The chat service returned an invalid response.');
+  }
+
+  return { reply: data.reply };
 }
 
 export interface FacultyProfile {
@@ -58,6 +89,10 @@ export interface NotificationRequest {
 }
 
 export const api = {
+  chat: {
+    send: sendChatMessage,
+  },
+
   auth: {
     studentRegister: (data: {
       name: string; email: string; rollNo: string; course: string; year: string; password: string;

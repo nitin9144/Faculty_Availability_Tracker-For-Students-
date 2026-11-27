@@ -1,10 +1,12 @@
 import { useRef, useState } from 'react';
 import { ArrowLeft, Bot, Plus, Send, Sparkles, UserRound } from 'lucide-react';
+import { api, type ChatRequestMessage } from '../lib/api';
 
 interface ChatMessage {
   id: number;
   role: 'assistant' | 'user';
   text: string;
+  isError?: boolean;
 }
 
 interface AIChatbotProps {
@@ -14,57 +16,72 @@ interface AIChatbotProps {
 const welcomeMessage: ChatMessage = {
   id: 1,
   role: 'assistant',
-  text: "Hello! I'm the VIPS student assistant. I can help you get started with the Faculty Availability Tracker. What would you like to know?",
+  text: "Hello! I'm the VIPS faculty availability assistant. Ask me about a faculty member's timetable or available times.",
 };
 
 const suggestions = [
-  'How do I find an available professor?',
-  'How do notifications work?',
-  'What can I do in the Faculty Tracker?',
+  'When is Dr. Ravi Kiran available today?',
+  'Which teacher can help me with DSA?',
+  'What are the free slots tomorrow?',
 ];
-
-function getDemoReply(message: string) {
-  const query = message.toLowerCase();
-
-  if (query.includes('notification') || query.includes('notify')) {
-    return 'To set an availability notification, open a faculty member’s card in the Faculty Tracker and choose “Notify Me.” You’ll need to be signed in with your student account.';
-  }
-  if (query.includes('available') || query.includes('find') || query.includes('professor')) {
-    return 'Open the Faculty Tracker to browse faculty availability. You can search by name, filter by department, and choose a status to narrow down the list.';
-  }
-  if (query.includes('tracker') || query.includes('what can')) {
-    return 'The Faculty Tracker lets students browse faculty profiles, check availability and location, filter by department or status, and request a notification when a faculty member becomes available.';
-  }
-  if (query.includes('hello') || query.includes('hi')) {
-    return 'Hi there! Ask me about finding faculty, checking availability, or setting notifications.';
-  }
-
-  return 'I’m a frontend demo assistant, so I can’t look up live information yet. Try asking how to find an available professor, set a notification, or use the Faculty Tracker.';
-}
 
 export function AIChatbot({ onBack }: AIChatbotProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([welcomeMessage]);
   const [draft, setDraft] = useState('');
+  const [isSending, setIsSending] = useState(false);
   const nextMessageId = useRef(2);
+  const conversationId = useRef(0);
 
-  const sendMessage = (message = draft) => {
+  const sendMessage = async (message = draft) => {
     const text = message.trim();
-    if (!text) return;
+    if (!text || isSending) return;
 
     const userMessage: ChatMessage = { id: nextMessageId.current++, role: 'user', text };
-    const assistantMessage: ChatMessage = {
-      id: nextMessageId.current++,
-      role: 'assistant',
-      text: getDemoReply(text),
-    };
+    const activeConversationId = conversationId.current;
+    const chatHistory: ChatRequestMessage[] = [
+      ...messages
+        .filter((previous) => previous.id !== welcomeMessage.id && !previous.isError)
+        .map(({ role, text: content }) => ({ role, content })),
+      { role: 'user', content: text },
+    ];
 
-    setMessages((current) => [...current, userMessage, assistantMessage]);
+    setMessages((current) => [...current, userMessage]);
     setDraft('');
+    setIsSending(true);
+
+    try {
+      const { reply } = await api.chat.send(chatHistory);
+      if (conversationId.current === activeConversationId) {
+        setMessages((current) => [
+          ...current,
+          { id: nextMessageId.current++, role: 'assistant', text: reply },
+        ]);
+      }
+    } catch (error) {
+      console.error('Failed to send chatbot message:', error);
+      if (conversationId.current === activeConversationId) {
+        setMessages((current) => [
+          ...current,
+          {
+            id: nextMessageId.current++,
+            role: 'assistant',
+            text: 'I could not connect to the assistant just now. Please try again.',
+            isError: true,
+          },
+        ]);
+      }
+    } finally {
+      if (conversationId.current === activeConversationId) {
+        setIsSending(false);
+      }
+    }
   };
 
   const startNewChat = () => {
+    conversationId.current += 1;
     setMessages([welcomeMessage]);
     setDraft('');
+    setIsSending(false);
   };
 
   return (
@@ -91,9 +108,9 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
           </button>
 
           <div className="mt-auto rounded-xl border border-white/15 bg-white/10 p-4">
-            <p className="text-sm font-semibold">Frontend preview</p>
+            <p className="text-sm font-semibold">Faculty availability</p>
             <p className="mt-1 text-xs leading-relaxed text-red-100">
-              Replies are demo responses. This chatbot is not connected to an AI service.
+              Ask about faculty timetables, subjects, and available times.
             </p>
           </div>
         </aside>
@@ -114,7 +131,7 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
               </div>
               <div>
                 <h1 className="font-semibold text-gray-900">AI Chatbot</h1>
-                <p className="text-xs text-gray-500">VIPS student assistant · Demo mode</p>
+                <p className="text-xs text-gray-500">VIPS faculty availability assistant</p>
               </div>
             </div>
             <button
@@ -141,7 +158,9 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
                   className={`max-w-[85%] whitespace-pre-line rounded-2xl px-4 py-3 text-sm leading-relaxed sm:max-w-[75%] ${
                     message.role === 'user'
                       ? 'rounded-br-md bg-red-700 text-white'
-                      : 'rounded-bl-md border border-red-100 bg-white text-gray-700 shadow-sm'
+                      : message.isError
+                        ? 'rounded-bl-md border border-amber-200 bg-amber-50 text-amber-900 shadow-sm'
+                        : 'rounded-bl-md border border-red-100 bg-white text-gray-700 shadow-sm'
                   }`}
                 >
                   {message.text}
@@ -154,13 +173,20 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
               </div>
             ))}
 
+            {isSending && (
+              <div className="ml-12 text-sm text-gray-500" role="status">
+                Checking faculty information...
+              </div>
+            )}
+
             {messages.length === 1 && (
               <div className="ml-12 flex max-w-2xl flex-wrap gap-2">
                 {suggestions.map((suggestion) => (
                   <button
                     key={suggestion}
                     type="button"
-                    onClick={() => sendMessage(suggestion)}
+                    onClick={() => void sendMessage(suggestion)}
+                    disabled={isSending}
                     className="rounded-full border border-red-200 bg-white px-3 py-2 text-left text-xs text-red-800 transition hover:border-red-400 hover:bg-red-50 sm:text-sm"
                   >
                     {suggestion}
@@ -173,7 +199,7 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
           <form
             onSubmit={(event) => {
               event.preventDefault();
-              sendMessage();
+              void sendMessage();
             }}
             className="border-t border-red-100 bg-white p-4 sm:px-6 sm:py-5"
           >
@@ -183,11 +209,12 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
                 onChange={(event) => setDraft(event.target.value)}
                 placeholder="Ask the VIPS assistant..."
                 aria-label="Message the VIPS assistant"
+                disabled={isSending}
                 className="min-w-0 flex-1 bg-transparent py-2 text-sm text-gray-800 outline-none placeholder:text-gray-400"
               />
               <button
                 type="submit"
-                disabled={!draft.trim()}
+                disabled={!draft.trim() || isSending}
                 aria-label="Send message"
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-red-700 text-white transition hover:bg-red-800 disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -195,7 +222,7 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
               </button>
             </div>
             <p className="mt-2 text-center text-xs text-gray-400">
-              Demo interface · No messages are sent to a server
+              Messages are sent to the faculty availability assistant.
             </p>
           </form>
         </section>
