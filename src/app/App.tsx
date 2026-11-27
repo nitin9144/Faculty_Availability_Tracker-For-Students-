@@ -12,8 +12,10 @@ import { StudentRegisterModal } from './components/StudentRegisterModal';
 import { FacultyRegisterModal } from './components/FacultyRegisterModal';
 import { StudentHeader } from './components/StudentHeader';
 import { LoginRequired } from './components/LoginRequired';
+import { AIChatbot } from './components/AIChatbot';
 import { api, type FacultyProfile, type NotificationRequest, type StudentUser } from './lib/api';
 import vipsImage from '../imports/image.png';
+import { Link, useLocation, useNavigate, useRoutes } from 'react-router';
 
 interface Student extends StudentUser {
   token: string;
@@ -30,6 +32,8 @@ interface SelectedFaculty {
 
 export default function App() {
   const [activeView, setActiveView] = useState<'landing' | 'tracker' | 'dashboard'>('landing');
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // Auth state
   const [student, setStudent] = useState<Student | null>(null);
@@ -176,7 +180,24 @@ export default function App() {
     loadFaculty();
   };
 
-  if (activeView === 'landing') {
+  const isChatbotRoute = location.pathname === '/ai-chatbot';
+  const chatbotRoute = useRoutes([
+    {
+      path: '/ai-chatbot',
+      element: student ? (
+        <AIChatbot
+          onBack={() => {
+            setActiveView('tracker');
+            navigate('/');
+          }}
+        />
+      ) : (
+        <LoginRequired onLoginClick={() => setIsLoginModalOpen(true)} />
+      ),
+    },
+  ]);
+
+  if (activeView === 'landing' && !isChatbotRoute) {
     return (
       <LandingPage
         onNavigate={setActiveView}
@@ -202,7 +223,10 @@ export default function App() {
 
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setActiveView('landing')}
+                onClick={() => {
+                  setActiveView('landing');
+                  navigate('/');
+                }}
                 className="px-4 py-2 rounded-lg font-medium bg-red-700 text-white hover:bg-red-600 transition-colors"
               >
                 ← Home
@@ -251,6 +275,18 @@ export default function App() {
                   Student Login
                 </button>
               )}
+
+              {student && (
+                <Link
+                  to="/ai-chatbot"
+                  className={`ml-2 px-6 py-2 rounded-lg font-medium transition-colors border-2 border-white ${
+                    isChatbotRoute ? 'bg-white text-red-600' : 'bg-red-700 text-white hover:bg-red-600'
+                  }`}
+                >
+                  AI Chatbot
+                </Link>
+              )}
+
             </div>
           </div>
         </div>
@@ -266,7 +302,7 @@ export default function App() {
       )}
 
       <main>
-        {activeView === 'dashboard' ? (
+        {isChatbotRoute ? chatbotRoute : activeView === 'dashboard' ? (
           faculty ? (
             <ProfessorDashboard faculty={faculty} onStatusUpdated={handleStatusUpdated} />
           ) : (
