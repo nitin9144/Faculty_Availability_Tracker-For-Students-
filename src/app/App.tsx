@@ -186,6 +186,7 @@ export default function App() {
       path: '/ai-chatbot',
       element: student ? (
         <AIChatbot
+          accessToken={student.token}
           onBack={() => {
             setActiveView('tracker');
             navigate('/');

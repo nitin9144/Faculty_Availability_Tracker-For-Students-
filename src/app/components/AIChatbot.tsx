@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
-import { ArrowLeft, Bot, Plus, Send, Sparkles, UserRound } from 'lucide-react';
-import { api, type ChatRequestMessage } from '../lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, Bot, Plus, Send, Sparkles, Trash2, UserRound } from 'lucide-react';
+import { api, type StoredChatConversation } from '../lib/api';
 
 interface ChatMessage {
   id: number;
@@ -10,7 +10,14 @@ interface ChatMessage {
 }
 
 interface AIChatbotProps {
+  accessToken: string;
   onBack: () => void;
+}
+
+interface ChatConversation {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
 }
 
 const welcomeMessage: ChatMessage = {
@@ -25,63 +32,192 @@ const suggestions = [
   'What are the free slots tomorrow?',
 ];
 
-export function AIChatbot({ onBack }: AIChatbotProps) {
-  const [messages, setMessages] = useState<ChatMessage[]>([welcomeMessage]);
+function toConversation(stored: StoredChatConversation): ChatConversation {
+  return {
+    id: stored.id,
+    title: stored.title,
+    messages: [
+      welcomeMessage,
+      ...stored.messages.map((message, index) => ({
+        id: index + 2,
+        role: message.role,
+        text: message.content,
+      })),
+    ],
+  };
+}
+
+export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
+  const [conversations, setConversations] = useState<ChatConversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
-  const [isSending, setIsSending] = useState(false);
+  const [sendingConversationIds, setSendingConversationIds] = useState<Set<string>>(() => new Set());
+  const [deletingConversationIds, setDeletingConversationIds] = useState<Set<string>>(() => new Set());
+  const [isLoadingSessions, setIsLoadingSessions] = useState(true);
+  const [isCreatingSession, setIsCreatingSession] = useState(false);
+  const [sessionError, setSessionError] = useState('');
   const nextMessageId = useRef(2);
-  const conversationId = useRef(0);
+  const loadedToken = useRef<string | null>(null);
+  const activeConversation =
+    conversations.find((conversation) => conversation.id === activeConversationId) ?? null;
+  const messages = activeConversation?.messages ?? [];
+  const isSending = activeConversation ? sendingConversationIds.has(activeConversation.id) : false;
+
+  useEffect(() => {
+    if (loadedToken.current === accessToken) return;
+    loadedToken.current = accessToken;
+    let cancelled = false;
+
+    const loadSessions = async () => {
+      setIsLoadingSessions(true);
+      setSessionError('');
+      try {
+        let stored = await api.chat.listSessions(accessToken);
+        if (stored.length === 0) {
+          stored = [await api.chat.createSession(accessToken)];
+        }
+        if (cancelled) return;
+
+        const loadedConversations = stored.map(toConversation);
+        const largestMessageId = loadedConversations.reduce(
+          (largest, conversation) =>
+            Math.max(largest, ...conversation.messages.map((message) => message.id)),
+          1,
+        );
+        nextMessageId.current = largestMessageId + 1;
+        setConversations(loadedConversations);
+        setActiveConversationId(loadedConversations[0]?.id ?? null);
+      } catch (error) {
+        console.error('Failed to load saved chatbot conversations:', error);
+        if (!cancelled) {
+          setSessionError('Could not load your saved conversations. Please try again.');
+        }
+      } finally {
+        if (!cancelled) setIsLoadingSessions(false);
+      }
+    };
+
+    void loadSessions();
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken]);
 
   const sendMessage = async (message = draft) => {
     const text = message.trim();
-    if (!text || isSending) return;
+    if (!activeConversation || !text || sendingConversationIds.has(activeConversation.id)) return;
 
+    const conversationId = activeConversation.id;
+    const isFirstMessage = !activeConversation.messages.some((previous) => previous.role === 'user');
     const userMessage: ChatMessage = { id: nextMessageId.current++, role: 'user', text };
-    const activeConversationId = conversationId.current;
-    const chatHistory: ChatRequestMessage[] = [
-      ...messages
-        .filter((previous) => previous.id !== welcomeMessage.id && !previous.isError)
-        .map(({ role, text: content }) => ({ role, content })),
-      { role: 'user', content: text },
-    ];
-
-    setMessages((current) => [...current, userMessage]);
+    setConversations((current) =>
+      current.map((conversation) =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              title: isFirstMessage ? text.slice(0, 40) : conversation.title,
+              messages: [...conversation.messages, userMessage],
+            }
+          : conversation,
+      ),
+    );
     setDraft('');
-    setIsSending(true);
+    setSendingConversationIds((current) => new Set(current).add(conversationId));
 
     try {
-      const { reply } = await api.chat.send(chatHistory);
-      if (conversationId.current === activeConversationId) {
-        setMessages((current) => [
-          ...current,
-          { id: nextMessageId.current++, role: 'assistant', text: reply },
-        ]);
-      }
+      await api.chat.saveMessage(accessToken, conversationId, 'user', text);
+      const { reply } = await api.chat.send(conversationId, text, accessToken);
+      await api.chat.saveMessage(accessToken, conversationId, 'assistant', reply);
+      const assistantMessage: ChatMessage = {
+        id: nextMessageId.current++,
+        role: 'assistant',
+        text: reply,
+      };
+      setConversations((current) =>
+        current.map((conversation) =>
+          conversation.id === conversationId
+            ? {
+                ...conversation,
+                messages: [...conversation.messages, assistantMessage],
+              }
+            : conversation,
+        ),
+      );
     } catch (error) {
       console.error('Failed to send chatbot message:', error);
-      if (conversationId.current === activeConversationId) {
-        setMessages((current) => [
-          ...current,
-          {
-            id: nextMessageId.current++,
-            role: 'assistant',
-            text: 'I could not connect to the assistant just now. Please try again.',
-            isError: true,
-          },
-        ]);
-      }
+      const errorMessage: ChatMessage = {
+        id: nextMessageId.current++,
+        role: 'assistant',
+        text: 'I could not connect to the assistant just now. Please try again.',
+        isError: true,
+      };
+      setConversations((current) =>
+        current.map((conversation) =>
+          conversation.id === conversationId
+            ? {
+                ...conversation,
+                messages: [...conversation.messages, errorMessage],
+              }
+            : conversation,
+        ),
+      );
     } finally {
-      if (conversationId.current === activeConversationId) {
-        setIsSending(false);
-      }
+      setSendingConversationIds((current) => {
+        const remaining = new Set(current);
+        remaining.delete(conversationId);
+        return remaining;
+      });
     }
   };
 
-  const startNewChat = () => {
-    conversationId.current += 1;
-    setMessages([welcomeMessage]);
-    setDraft('');
-    setIsSending(false);
+  const startNewChat = async () => {
+    if (isCreatingSession) return;
+    setIsCreatingSession(true);
+    setSessionError('');
+    try {
+      const stored = await api.chat.createSession(accessToken);
+      const conversation = toConversation(stored);
+      setConversations((current) => [conversation, ...current]);
+      setActiveConversationId(conversation.id);
+      setDraft('');
+    } catch (error) {
+      console.error('Failed to create chatbot conversation:', error);
+      setSessionError('Could not create a conversation. Please try again.');
+    } finally {
+      setIsCreatingSession(false);
+    }
+  };
+
+  const deleteConversation = async (conversation: ChatConversation) => {
+    if (sendingConversationIds.has(conversation.id) || deletingConversationIds.has(conversation.id)) return;
+    if (!window.confirm(`Delete "${conversation.title}" and all its messages? This cannot be undone.`)) return;
+
+    setDeletingConversationIds((current) => new Set(current).add(conversation.id));
+    setSessionError('');
+    try {
+      await api.chat.deleteSession(accessToken, conversation.id);
+      const remaining = conversations.filter((item) => item.id !== conversation.id);
+      setConversations(remaining);
+
+      if (activeConversationId === conversation.id) {
+        if (remaining.length > 0) {
+          setActiveConversationId(remaining[0].id);
+        } else {
+          const replacement = toConversation(await api.chat.createSession(accessToken));
+          setConversations([replacement]);
+          setActiveConversationId(replacement.id);
+        }
+      }
+    } catch (error) {
+      console.error('Failed to delete chatbot conversation:', error);
+      setSessionError('Could not delete the conversation. Please try again.');
+    } finally {
+      setDeletingConversationIds((current) => {
+        const remaining = new Set(current);
+        remaining.delete(conversation.id);
+        return remaining;
+      });
+    }
   };
 
   return (
@@ -100,14 +236,50 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
 
           <button
             type="button"
-            onClick={startNewChat}
-            className="flex items-center justify-center gap-2 rounded-lg border border-white/30 bg-white/10 px-4 py-3 text-sm font-medium transition hover:bg-white/20"
+            onClick={() => void startNewChat()}
+            disabled={isLoadingSessions || isCreatingSession}
+            className="flex items-center justify-center gap-2 rounded-lg border border-white/30 bg-white/10 px-4 py-3 text-sm font-medium transition hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
             New conversation
           </button>
 
-          <div className="mt-auto rounded-xl border border-white/15 bg-white/10 p-4">
+          <nav className="flex-1 space-y-1 overflow-y-auto" aria-label="Conversations">
+            {conversations.map((conversation) => {
+              const isActive = conversation.id === activeConversationId;
+              const isDeleting = deletingConversationIds.has(conversation.id);
+              const isConversationSending = sendingConversationIds.has(conversation.id);
+              return (
+                <div
+                  key={conversation.id}
+                  className={`flex items-center gap-1 rounded-lg ${
+                    isActive ? 'bg-white/20 font-medium' : 'hover:bg-white/10'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveConversationId(conversation.id)}
+                    aria-current={isActive ? 'page' : undefined}
+                    className="min-w-0 flex-1 truncate px-3 py-2 text-left text-sm"
+                  >
+                    {conversation.title}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteConversation(conversation)}
+                    disabled={isDeleting || isConversationSending}
+                    aria-label={`Delete conversation: ${conversation.title}`}
+                    title="Delete conversation"
+                    className="mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-red-100 transition hover:bg-white/15 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </nav>
+
+          <div className="mt-4 rounded-xl border border-white/15 bg-white/10 p-4">
             <p className="text-sm font-semibold">Faculty availability</p>
             <p className="mt-1 text-xs leading-relaxed text-red-100">
               Ask about faculty timetables, subjects, and available times.
@@ -136,14 +308,62 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
             </div>
             <button
               type="button"
-              onClick={startNewChat}
-              className="rounded-lg px-3 py-2 text-sm font-medium text-red-700 transition hover:bg-red-50 md:hidden"
+              onClick={() => void startNewChat()}
+              disabled={isLoadingSessions || isCreatingSession}
+              className="rounded-lg px-3 py-2 text-sm font-medium text-red-700 transition hover:bg-red-50 disabled:opacity-50 md:hidden"
             >
               New chat
             </button>
           </header>
 
+          <nav className="flex gap-2 overflow-x-auto border-b border-red-100 bg-white p-2 md:hidden" aria-label="Conversations">
+            {conversations.map((conversation) => {
+              const isActive = conversation.id === activeConversationId;
+              const isDeleting = deletingConversationIds.has(conversation.id);
+              const isConversationSending = sendingConversationIds.has(conversation.id);
+              return (
+                <div
+                  key={conversation.id}
+                  className={`flex max-w-52 shrink-0 items-center gap-1 rounded-lg ${
+                    isActive ? 'bg-red-100 text-red-800' : 'text-gray-600 hover:bg-red-50'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveConversationId(conversation.id)}
+                    aria-current={isActive ? 'page' : undefined}
+                    className="min-w-0 flex-1 truncate px-3 py-2 text-left text-xs font-medium"
+                  >
+                    {conversation.title}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void deleteConversation(conversation)}
+                    disabled={isDeleting || isConversationSending}
+                    aria-label={`Delete conversation: ${conversation.title}`}
+                    title="Delete conversation"
+                    className="mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-red-700 transition hover:bg-red-200 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </nav>
+
           <div className="flex-1 space-y-5 overflow-y-auto bg-gradient-to-b from-white to-red-50/40 px-4 py-6 sm:px-8">
+            {isLoadingSessions && (
+              <div className="ml-12 text-sm text-gray-500" role="status">
+                Loading your conversations...
+              </div>
+            )}
+
+            {sessionError && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="alert">
+                {sessionError}
+              </div>
+            )}
+
             {messages.map((message) => (
               <div
                 key={message.id}
@@ -179,14 +399,14 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
               </div>
             )}
 
-            {messages.length === 1 && (
+            {activeConversation && messages.length === 1 && (
               <div className="ml-12 flex max-w-2xl flex-wrap gap-2">
                 {suggestions.map((suggestion) => (
                   <button
                     key={suggestion}
                     type="button"
                     onClick={() => void sendMessage(suggestion)}
-                    disabled={isSending}
+                    disabled={isSending || isLoadingSessions}
                     className="rounded-full border border-red-200 bg-white px-3 py-2 text-left text-xs text-red-800 transition hover:border-red-400 hover:bg-red-50 sm:text-sm"
                   >
                     {suggestion}
@@ -209,12 +429,12 @@ export function AIChatbot({ onBack }: AIChatbotProps) {
                 onChange={(event) => setDraft(event.target.value)}
                 placeholder="Ask the VIPS assistant..."
                 aria-label="Message the VIPS assistant"
-                disabled={isSending}
+                disabled={isSending || isLoadingSessions || !activeConversation}
                 className="min-w-0 flex-1 bg-transparent py-2 text-sm text-gray-800 outline-none placeholder:text-gray-400"
               />
               <button
                 type="submit"
-                disabled={!draft.trim() || isSending}
+                disabled={!draft.trim() || isSending || isLoadingSessions || !activeConversation}
                 aria-label="Send message"
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-red-700 text-white transition hover:bg-red-800 disabled:cursor-not-allowed disabled:opacity-40"
               >

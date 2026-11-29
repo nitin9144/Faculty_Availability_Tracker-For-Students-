@@ -6,6 +6,19 @@ export const supabase = createClient(
   publicAnonKey,
 );
 
+export function createAuthenticatedSupabase(accessToken: string) {
+  return createClient(`https://${projectId}.supabase.co`, publicAnonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    global: {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  });
+}
+
 export type UserRole = 'student' | 'faculty';
 
 export interface StudentMeta {

@@ -1,4 +1,5 @@
 import { projectId, publicAnonKey } from '/utils/supabase/info';
+import { createAuthenticatedSupabase } from './supabase';
 
 const BASE = `https://${projectId}.supabase.co/functions/v1/make-server-8e27595f`;
 const CHAT_API_BASE = (
@@ -30,16 +31,108 @@ export interface StudentUser {
   role: 'student';
 }
 
-export interface ChatRequestMessage {
+export interface StoredChatMessage {
   role: 'user' | 'assistant';
   content: string;
 }
 
-async function sendChatMessage(messages: ChatRequestMessage[]): Promise<{ reply: string }> {
+export interface StoredChatConversation {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messages: StoredChatMessage[];
+}
+
+async function listChatSessions(accessToken: string): Promise<StoredChatConversation[]> {
+  const client = createAuthenticatedSupabase(accessToken);
+  const { data: sessions, error: sessionsError } = await client
+    .from('chat_sessions')
+    .select('id, title, updated_at')
+    .order('updated_at', { ascending: false });
+
+  if (sessionsError) throw new Error(sessionsError.message);
+  const sessionRows = sessions ?? [];
+  if (!sessionRows.length) return [];
+
+  const { data: messages, error: messagesError } = await client
+    .from('chat_messages')
+    .select('id, session_id, role, content')
+    .in('session_id', sessionRows.map((session) => session.id))
+    .order('id', { ascending: true });
+
+  if (messagesError) throw new Error(messagesError.message);
+
+  const messagesBySession = new Map<string, StoredChatMessage[]>();
+  for (const message of messages ?? []) {
+    const conversationMessages = messagesBySession.get(message.session_id) ?? [];
+    conversationMessages.push({
+      role: message.role,
+      content: message.content,
+    });
+    messagesBySession.set(message.session_id, conversationMessages);
+  }
+
+  return sessionRows.map((session) => ({
+    id: session.id,
+    title: session.title,
+    updatedAt: session.updated_at,
+    messages: messagesBySession.get(session.id) ?? [],
+  }));
+}
+
+async function createChatSession(accessToken: string): Promise<StoredChatConversation> {
+  const { data, error } = await createAuthenticatedSupabase(accessToken)
+    .from('chat_sessions')
+    .insert({ title: 'New conversation' })
+    .select('id, title, updated_at')
+    .single();
+
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error('The chat service returned no session record.');
+
+  return {
+    id: data.id,
+    title: data.title,
+    updatedAt: data.updated_at,
+    messages: [],
+  };
+}
+
+async function deleteChatSession(accessToken: string, sessionId: string): Promise<void> {
+  const { error } = await createAuthenticatedSupabase(accessToken)
+    .from('chat_sessions')
+    .delete()
+    .eq('id', sessionId);
+
+  if (error) throw new Error(error.message);
+}
+
+async function saveChatMessage(
+  accessToken: string,
+  sessionId: string,
+  role: StoredChatMessage['role'],
+  content: string,
+): Promise<void> {
+  const { error } = await createAuthenticatedSupabase(accessToken)
+    .from('chat_messages')
+    .insert({ session_id: sessionId, role, content });
+
+  if (error) throw new Error(error.message);
+}
+
+async function sendChatMessage(
+  sessionId: string,
+  message: string,
+  accessToken: string,
+): Promise<{ reply: string }> {
   const response = await fetch(`${CHAT_API_BASE}/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messages }),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+      apikey: publicAnonKey,
+    },
+    body: JSON.stringify({ session_id: sessionId, message }),
   });
   const data: unknown = await response.json();
 
@@ -90,6 +183,10 @@ export interface NotificationRequest {
 
 export const api = {
   chat: {
+    listSessions: listChatSessions,
+    createSession: createChatSession,
+    deleteSession: deleteChatSession,
+    saveMessage: saveChatMessage,
     send: sendChatMessage,
   },
 
