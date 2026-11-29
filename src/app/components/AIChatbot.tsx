@@ -53,6 +53,7 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
   const [draft, setDraft] = useState('');
   const [sendingConversationIds, setSendingConversationIds] = useState<Set<string>>(() => new Set());
   const [deletingConversationIds, setDeletingConversationIds] = useState<Set<string>>(() => new Set());
+  const [streamingStatuses, setStreamingStatuses] = useState<Record<string, string>>({});
   const [isLoadingSessions, setIsLoadingSessions] = useState(true);
   const [isCreatingSession, setIsCreatingSession] = useState(false);
   const [sessionError, setSessionError] = useState('');
@@ -62,6 +63,7 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
     conversations.find((conversation) => conversation.id === activeConversationId) ?? null;
   const messages = activeConversation?.messages ?? [];
   const isSending = activeConversation ? sendingConversationIds.has(activeConversation.id) : false;
+  const streamingStatus = activeConversation ? streamingStatuses[activeConversation.id] : undefined;
 
   useEffect(() => {
     if (loadedToken.current === accessToken) return;
@@ -110,35 +112,72 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
     const conversationId = activeConversation.id;
     const isFirstMessage = !activeConversation.messages.some((previous) => previous.role === 'user');
     const userMessage: ChatMessage = { id: nextMessageId.current++, role: 'user', text };
+    const assistantMessageId = nextMessageId.current++;
     setConversations((current) =>
       current.map((conversation) =>
         conversation.id === conversationId
           ? {
               ...conversation,
               title: isFirstMessage ? text.slice(0, 40) : conversation.title,
-              messages: [...conversation.messages, userMessage],
+              messages: [...conversation.messages, userMessage, {
+                id: assistantMessageId,
+                role: 'assistant',
+                text: '',
+              }],
             }
           : conversation,
       ),
     );
     setDraft('');
     setSendingConversationIds((current) => new Set(current).add(conversationId));
+    setStreamingStatuses((current) => ({ ...current, [conversationId]: 'Sending your question...' }));
 
     try {
       await api.chat.saveMessage(accessToken, conversationId, 'user', text);
-      const { reply } = await api.chat.send(conversationId, text, accessToken);
+      setStreamingStatuses((current) => ({ ...current, [conversationId]: 'Starting the assistant...' }));
+      const { reply } = await api.chat.send(conversationId, text, accessToken, (event) => {
+        if (event.type === 'status') {
+          setStreamingStatuses((current) => ({ ...current, [conversationId]: event.message }));
+        } else if (event.type === 'token') {
+          setStreamingStatuses((current) => ({ ...current, [conversationId]: 'Writing a reply...' }));
+          setConversations((current) =>
+            current.map((conversation) =>
+              conversation.id === conversationId
+                ? {
+                    ...conversation,
+                    messages: conversation.messages.map((item) =>
+                      item.id === assistantMessageId
+                        ? { ...item, text: item.text + event.content }
+                        : item,
+                    ),
+                  }
+                : conversation,
+            ),
+          );
+        } else {
+          setConversations((current) =>
+            current.map((conversation) =>
+              conversation.id === conversationId
+                ? {
+                    ...conversation,
+                    messages: conversation.messages.map((item) =>
+                      item.id === assistantMessageId ? { ...item, text: event.reply } : item,
+                    ),
+                  }
+                : conversation,
+            ),
+          );
+        }
+      });
       await api.chat.saveMessage(accessToken, conversationId, 'assistant', reply);
-      const assistantMessage: ChatMessage = {
-        id: nextMessageId.current++,
-        role: 'assistant',
-        text: reply,
-      };
       setConversations((current) =>
         current.map((conversation) =>
           conversation.id === conversationId
             ? {
                 ...conversation,
-                messages: [...conversation.messages, assistantMessage],
+                messages: conversation.messages.map((item) =>
+                  item.id === assistantMessageId ? { ...item, text: reply } : item,
+                ),
               }
             : conversation,
         ),
@@ -156,7 +195,9 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
           conversation.id === conversationId
             ? {
                 ...conversation,
-                messages: [...conversation.messages, errorMessage],
+                messages: conversation.messages.map((item) =>
+                  item.id === assistantMessageId ? errorMessage : item,
+                ),
               }
             : conversation,
         ),
@@ -165,6 +206,11 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
       setSendingConversationIds((current) => {
         const remaining = new Set(current);
         remaining.delete(conversationId);
+        return remaining;
+      });
+      setStreamingStatuses((current) => {
+        const remaining = { ...current };
+        delete remaining[conversationId];
         return remaining;
       });
     }
@@ -364,7 +410,7 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
               </div>
             )}
 
-            {messages.map((message) => (
+            {messages.filter((message) => message.role === 'user' || message.text).map((message) => (
               <div
                 key={message.id}
                 className={`flex items-start gap-3 ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}
@@ -395,7 +441,7 @@ export function AIChatbot({ accessToken, onBack }: AIChatbotProps) {
 
             {isSending && (
               <div className="ml-12 text-sm text-gray-500" role="status">
-                Checking faculty information...
+                {streamingStatus ?? 'Working on your response...'}
               </div>
             )}
 

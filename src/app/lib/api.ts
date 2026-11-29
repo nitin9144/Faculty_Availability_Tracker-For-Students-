@@ -43,6 +43,11 @@ export interface StoredChatConversation {
   messages: StoredChatMessage[];
 }
 
+export type ChatStreamEvent =
+  | { type: 'status'; message: string }
+  | { type: 'token'; content: string }
+  | { type: 'done'; reply: string };
+
 async function listChatSessions(accessToken: string): Promise<StoredChatConversation[]> {
   const client = createAuthenticatedSupabase(accessToken);
   const { data: sessions, error: sessionsError } = await client
@@ -124,6 +129,7 @@ async function sendChatMessage(
   sessionId: string,
   message: string,
   accessToken: string,
+  onEvent: (event: ChatStreamEvent) => void,
 ): Promise<{ reply: string }> {
   const response = await fetch(`${CHAT_API_BASE}/chat`, {
     method: 'POST',
@@ -134,9 +140,15 @@ async function sendChatMessage(
     },
     body: JSON.stringify({ session_id: sessionId, message }),
   });
-  const data: unknown = await response.json();
+  const isEventStream = response.headers.get('content-type')?.includes('text/event-stream') ?? false;
+  let data: unknown;
 
   if (!response.ok) {
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
     const detail =
       typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string'
         ? data.detail
@@ -144,11 +156,73 @@ async function sendChatMessage(
     throw new Error(detail);
   }
 
-  if (typeof data !== 'object' || data === null || !('reply' in data) || typeof data.reply !== 'string') {
+  if (!isEventStream) {
+    data = await response.json();
+    if (typeof data === 'object' && data !== null && 'reply' in data && typeof data.reply === 'string') {
+      return { reply: data.reply };
+    }
     throw new Error('The chat service returned an invalid response.');
   }
 
-  return { reply: data.reply };
+  if (!response.body) throw new Error('The chat service did not provide a response stream.');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let reply = '';
+
+  const handleFrame = (frame: string) => {
+    let eventType = 'message';
+    const dataLines: string[] = [];
+    for (const line of frame.split('\n')) {
+      if (line.startsWith('event:')) eventType = line.slice(6).trim();
+      if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (!dataLines.length) return;
+
+    const eventData: unknown = JSON.parse(dataLines.join('\n'));
+    if (eventType === 'status' && typeof eventData === 'object' && eventData !== null &&
+      'message' in eventData && typeof eventData.message === 'string') {
+      onEvent({ type: 'status', message: eventData.message });
+    } else if (eventType === 'token' && typeof eventData === 'object' && eventData !== null &&
+      'content' in eventData && typeof eventData.content === 'string') {
+      onEvent({ type: 'token', content: eventData.content });
+    } else if (eventType === 'done' && typeof eventData === 'object' && eventData !== null &&
+      'reply' in eventData && typeof eventData.reply === 'string') {
+      reply = eventData.reply;
+      onEvent({ type: 'done', reply });
+    } else if (eventType === 'error') {
+      const detail =
+        typeof eventData === 'object' && eventData !== null && 'detail' in eventData &&
+        typeof eventData.detail === 'string'
+          ? eventData.detail
+          : 'The chatbot is temporarily unavailable.';
+      throw new Error(detail);
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      buffer = buffer.replace(/\r\n/g, '\n');
+      let frameEnd = buffer.indexOf('\n\n');
+      while (frameEnd !== -1) {
+        handleFrame(buffer.slice(0, frameEnd));
+        buffer = buffer.slice(frameEnd + 2);
+        frameEnd = buffer.indexOf('\n\n');
+      }
+      if (done) {
+        if (buffer.trim()) handleFrame(buffer);
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!reply) throw new Error('The chat stream ended before a reply was received.');
+  return { reply };
 }
 
 export interface FacultyProfile {
